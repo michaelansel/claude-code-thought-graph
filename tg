@@ -1,0 +1,723 @@
+#!/usr/bin/env python3
+"""Ithaca graph engine — minimal JSONL-based thought tracker.
+
+STATUS MODEL:
+- open: active, in the ready queue
+- closed: work complete (with reason)
+
+NODE TYPES:
+- thought: raw input, needs refinement
+- task: actionable, clear enough to execute
+- question: needs human input (excluded from ready queue)
+- awaiting: waiting on external condition (excluded from ready queue; closed by background process when condition met)
+
+RELATIONSHIP TYPES:
+- derived-from: provenance (child derived from parent)
+- blocks: directional dependency
+- related-to: bidirectional link
+- parent-of: containment
+- supersedes: A supersedes B means A's thinking replaces B; auto-closes B and its open children
+"""
+
+import argparse
+import datetime
+import fcntl
+import json
+import os
+import random
+import string
+import sys
+from dataclasses import dataclass, field, asdict
+from typing import Optional
+
+
+# --- Constants ---
+
+VALID_NODE_TYPES = {"thought", "task", "question", "awaiting"}
+VALID_REL_TYPES = {"derived-from", "blocks", "related-to", "parent-of", "supersedes"}
+VALID_STATUSES = {"open", "closed"}
+GRAPH_DIR = "graph"
+EVENTS_FILE = "events.jsonl"
+LOCK_FILE = "events.lock"
+ID_LENGTH = 6
+ID_CHARS = string.ascii_lowercase + string.digits
+
+
+# --- Data Classes ---
+
+@dataclass
+class Node:
+    id: str
+    type: str
+    title: str
+    body: str = ""
+    status: str = "open"
+    priority: int = 3
+    labels: list = field(default_factory=list)
+    created_at: str = ""
+    updated_at: str = ""
+    closed_at: str = ""
+    close_reason: str = ""
+
+
+@dataclass
+class Edge:
+    from_id: str
+    to_id: str
+    rel_type: str
+    created_at: str = ""
+
+
+# --- Graph Class ---
+
+class GraphError(Exception):
+    pass
+
+
+class Graph:
+    def __init__(self, path: str):
+        self.path = path
+        self.nodes: dict[str, Node] = {}
+        self.edges: list[Edge] = []
+        self._events: list[dict] = []
+
+    @classmethod
+    def load(cls, path: str) -> "Graph":
+        g = cls(path)
+        if os.path.exists(path):
+            with open(path, "r") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    event = json.loads(line)
+                    g._apply(event, record=True)
+        return g
+
+    def _apply(self, event: dict, record: bool = True):
+        if record:
+            self._events.append(event)
+        op = event["op"]
+        if op == "create_node":
+            self.nodes[event["id"]] = Node(
+                id=event["id"],
+                type=event["type"],
+                title=event["title"],
+                body=event.get("body", ""),
+                status="open",
+                priority=event.get("priority", 3),
+                labels=event.get("labels", []),
+                created_at=event["ts"],
+                updated_at=event["ts"],
+            )
+        elif op == "update_node":
+            node = self.nodes.get(event["id"])
+            if node is None:
+                return  # skip during replay if node missing
+            for k in ("type", "title", "body", "status", "priority", "labels",
+                       "closed_at", "close_reason"):
+                if k in event:
+                    setattr(node, k, event[k])
+            node.updated_at = event["ts"]
+        elif op == "add_edge":
+            self.edges.append(Edge(
+                from_id=event["from_id"],
+                to_id=event["to_id"],
+                rel_type=event["rel_type"],
+                created_at=event["ts"],
+            ))
+        elif op == "remove_edge":
+            self.edges = [
+                e for e in self.edges
+                if not (e.from_id == event["from_id"]
+                        and e.to_id == event["to_id"]
+                        and e.rel_type == event["rel_type"])
+            ]
+
+    def _now(self) -> str:
+        return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    def _gen_id(self) -> str:
+        for _ in range(1000):
+            nid = "".join(random.choices(ID_CHARS, k=ID_LENGTH))
+            if nid not in self.nodes:
+                return nid
+        raise GraphError("failed to generate unique ID after 1000 attempts")
+
+    def _append(self, event: dict):
+        self._apply(event)
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        lock_path = os.path.join(os.path.dirname(self.path) or ".", LOCK_FILE)
+        lock_fd = open(lock_path, "w")
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            with open(self.path, "a") as f:
+                f.write(json.dumps(event) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            lock_fd.close()
+
+    # --- Mutations ---
+
+    def create_node(self, title: str, type: str = "thought", priority: int = 3,
+                    body: str = "", labels: list | None = None) -> Node:
+        if type not in VALID_NODE_TYPES:
+            raise GraphError(f"invalid node type '{type}', must be one of {sorted(VALID_NODE_TYPES)}")
+        if not isinstance(priority, int) or priority < 0 or priority > 4:
+            raise GraphError(f"invalid priority {priority}, must be 0-4")
+        nid = self._gen_id()
+        event = {
+            "ts": self._now(),
+            "op": "create_node",
+            "id": nid,
+            "type": type,
+            "title": title,
+            "body": body,
+            "priority": priority,
+            "labels": labels or [],
+        }
+        self._append(event)
+        return self.nodes[nid]
+
+    def update_node(self, nid: str, **kwargs) -> Node:
+        if nid not in self.nodes:
+            raise GraphError(f"node '{nid}' not found")
+        allowed = {"type", "title", "body", "priority", "labels", "status"}
+        bad = set(kwargs) - allowed
+        if bad:
+            raise GraphError(f"cannot update fields: {bad}")
+        if "type" in kwargs and kwargs["type"] not in VALID_NODE_TYPES:
+            raise GraphError(f"invalid node type '{kwargs['type']}'")
+        if "priority" in kwargs:
+            p = kwargs["priority"]
+            if not isinstance(p, int) or p < 0 or p > 4:
+                raise GraphError(f"invalid priority {p}, must be 0-4")
+        event = {"ts": self._now(), "op": "update_node", "id": nid, **kwargs}
+        self._append(event)
+        return self.nodes[nid]
+
+    def close_node(self, nid: str, reason: str = "") -> Node:
+        if nid not in self.nodes:
+            raise GraphError(f"node '{nid}' not found")
+        if self.nodes[nid].status == "closed":
+            raise GraphError(f"node '{nid}' is already closed")
+        ts = self._now()
+        event = {
+            "ts": ts,
+            "op": "update_node",
+            "id": nid,
+            "status": "closed",
+            "closed_at": ts,
+            "close_reason": reason,
+        }
+        self._append(event)
+        return self.nodes[nid]
+
+    def add_edge(self, from_id: str, to_id: str, rel_type: str) -> Edge:
+        if rel_type not in VALID_REL_TYPES:
+            raise GraphError(f"invalid rel_type '{rel_type}', must be one of {sorted(VALID_REL_TYPES)}")
+        if from_id not in self.nodes:
+            raise GraphError(f"node '{from_id}' not found")
+        if to_id not in self.nodes:
+            raise GraphError(f"node '{to_id}' not found")
+        # Check duplicate
+        for e in self.edges:
+            if e.from_id == from_id and e.to_id == to_id and e.rel_type == rel_type:
+                raise GraphError(f"edge already exists: {from_id} --{rel_type}--> {to_id}")
+        event = {
+            "ts": self._now(),
+            "op": "add_edge",
+            "from_id": from_id,
+            "to_id": to_id,
+            "rel_type": rel_type,
+        }
+        self._append(event)
+        edge = self.edges[-1]
+
+        # supersedes: auto-close the superseded node and cascade to its open children
+        if rel_type == "supersedes":
+            superseded = self.nodes.get(to_id)
+            if superseded and superseded.status != "closed":
+                self.close_node(to_id, reason=f"superseded by {from_id}")
+            # Find all direct children derived-from the superseded node and close open ones
+            children = [
+                e.from_id for e in self.edges
+                if e.rel_type == "derived-from" and e.to_id == to_id
+            ]
+            for child_id in children:
+                child = self.nodes.get(child_id)
+                if child and child.status != "closed":
+                    self.close_node(child_id, reason=f"cascaded close: parent {to_id} superseded by {from_id}")
+
+        return edge
+
+    def remove_edge(self, from_id: str, to_id: str, rel_type: str):
+        found = any(
+            e.from_id == from_id and e.to_id == to_id and e.rel_type == rel_type
+            for e in self.edges
+        )
+        if not found:
+            raise GraphError(f"edge not found: {from_id} --{rel_type}--> {to_id}")
+        event = {
+            "ts": self._now(),
+            "op": "remove_edge",
+            "from_id": from_id,
+            "to_id": to_id,
+            "rel_type": rel_type,
+        }
+        self._append(event)
+
+    # --- Queries ---
+
+    def get_node(self, nid: str) -> Node:
+        if nid not in self.nodes:
+            raise GraphError(f"node '{nid}' not found")
+        return self.nodes[nid]
+
+    def list_nodes(self, type: str | None = None, status: str | None = None,
+                   priority: int | None = None, label: str | None = None) -> list[Node]:
+        result = list(self.nodes.values())
+        if type is not None:
+            result = [n for n in result if n.type == type]
+        if status is not None:
+            result = [n for n in result if n.status == status]
+        if priority is not None:
+            result = [n for n in result if n.priority == priority]
+        if label is not None:
+            result = [n for n in result if label in n.labels]
+        return result
+
+    def get_edges(self, node_id: str | None = None,
+                  rel_type: str | None = None) -> list[Edge]:
+        result = self.edges
+        if node_id is not None:
+            result = [e for e in result if e.from_id == node_id or e.to_id == node_id]
+        if rel_type is not None:
+            result = [e for e in result if e.rel_type == rel_type]
+        return result
+
+    def ready_queue(self) -> list[Node]:
+        open_ids = {n.id for n in self.nodes.values() if n.status == "open"}
+        blocked_ids = set()
+        for e in self.edges:
+            if e.rel_type == "blocks" and e.from_id in open_ids:
+                blocked_ids.add(e.to_id)
+        ready = [
+            n for n in self.nodes.values()
+            if n.status == "open" and n.id not in blocked_ids
+            and n.type not in ("question", "awaiting")
+        ]
+        ready.sort(key=lambda n: (n.priority, n.created_at))
+        return ready
+
+    def question_queue(self) -> list[Node]:
+        """Return open, unblocked question nodes (excluded from ready_queue)."""
+        open_ids = {n.id for n in self.nodes.values() if n.status == "open"}
+        blocked_ids = set()
+        for e in self.edges:
+            if e.rel_type == "blocks" and e.from_id in open_ids:
+                blocked_ids.add(e.to_id)
+        questions = [
+            n for n in self.nodes.values()
+            if n.status == "open" and n.id not in blocked_ids
+            and n.type == "question"
+        ]
+        questions.sort(key=lambda n: (n.priority, n.created_at))
+        return questions
+
+    def awaiting_queue(self) -> list[Node]:
+        """Return open awaiting nodes (excluded from ready_queue; waiting on external conditions)."""
+        awaiting = [
+            n for n in self.nodes.values()
+            if n.status == "open" and n.type == "awaiting"
+        ]
+        awaiting.sort(key=lambda n: (n.priority, n.created_at))
+        return awaiting
+
+    def get_events(self, node_id: str | None = None) -> list[dict]:
+        if node_id is None:
+            return list(self._events)
+        return [
+            e for e in self._events
+            if e.get("id") == node_id
+            or e.get("from_id") == node_id
+            or e.get("to_id") == node_id
+        ]
+
+
+# --- Repo Root Discovery ---
+
+def find_graph_path(start_dir: str | None = None) -> str:
+    d = os.path.abspath(start_dir or os.getcwd())
+    while True:
+        candidate = os.path.join(d, GRAPH_DIR, EVENTS_FILE)
+        if os.path.exists(candidate):
+            return candidate
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    # Default: create in cwd
+    return os.path.join(os.path.abspath(start_dir or os.getcwd()), GRAPH_DIR, EVENTS_FILE)
+
+
+# --- CLI Formatting ---
+
+def format_node(node: Node, edges: list[Edge] | None = None) -> str:
+    lines = [
+        f"[{node.id}] {node.title}",
+        f"  type: {node.type}  status: {node.status}  priority: {node.priority}",
+    ]
+    if node.labels:
+        lines.append(f"  labels: {', '.join(node.labels)}")
+    if node.body:
+        lines.append(f"  body: {node.body}")
+    lines.append(f"  created: {node.created_at}")
+    if node.status == "closed":
+        lines.append(f"  closed: {node.closed_at}")
+        if node.close_reason:
+            lines.append(f"  reason: {node.close_reason}")
+    if edges:
+        lines.append("  edges:")
+        for e in edges:
+            if e.from_id == node.id:
+                lines.append(f"    --{e.rel_type}--> {e.to_id}")
+            else:
+                lines.append(f"    <--{e.rel_type}-- {e.from_id}")
+    return "\n".join(lines)
+
+
+def format_node_short(node: Node, show_acceptance: bool = False) -> str:
+    labels = f" [{','.join(node.labels)}]" if node.labels else ""
+    line1 = f"[{node.id}] P{node.priority} {node.type:8s} {node.title}{labels}"
+
+    # Optionally show first line of acceptance criteria
+    if show_acceptance and node.body:
+        first_line = node.body.split('\n')[0]
+        if first_line.lower().startswith('acceptance:') or 'acceptance' in first_line.lower():
+            # Extract acceptance criteria
+            criteria = first_line.replace('Acceptance:', '').replace('acceptance:', '').strip()
+            if criteria:
+                line1 += f"\n  └─ {criteria[:70]}{'...' if len(criteria) > 70 else ''}"
+
+    return line1
+
+
+def node_to_dict(node: Node) -> dict:
+    return asdict(node)
+
+
+def edge_to_dict(edge: Edge) -> dict:
+    return asdict(edge)
+
+
+# --- CLI ---
+
+def main(argv: list[str] | None = None):
+    parser = argparse.ArgumentParser(prog="it", description="Ithaca graph engine")
+    sub = parser.add_subparsers(dest="command")
+
+    # create
+    p_create = sub.add_parser("create", help="Create a node")
+    p_create.add_argument("title", help="Node title")
+    p_create.add_argument("--type", default="thought", choices=sorted(VALID_NODE_TYPES))
+    p_create.add_argument("--priority", type=int, default=3)
+    p_create.add_argument("--body", default=None)
+    p_create.add_argument("--body-file", default=None, help="Read body from file")
+    p_create.add_argument("--no-body", action="store_true", help="Explicitly skip body requirement (for label-only nodes)")
+    p_create.add_argument("--labels", default="")
+
+    # show
+    p_show = sub.add_parser("show", help="Show a node")
+    p_show.add_argument("id", help="Node ID")
+    p_show.add_argument("--json", action="store_true")
+    p_show.add_argument("--children", action="store_true", help="Show nodes derived from this node")
+
+    # list
+    p_list = sub.add_parser("list", help="List nodes")
+    p_list.add_argument("--type", default=None)
+    p_list.add_argument("--status", default=None)
+    p_list.add_argument("--priority", type=int, default=None)
+    p_list.add_argument("--label", default=None)
+    p_list.add_argument("--json", action="store_true")
+
+    # update
+    p_update = sub.add_parser("update", help="Update a node")
+    p_update.add_argument("id", help="Node ID")
+    p_update.add_argument("--type", default=None)
+    p_update.add_argument("--title", default=None)
+    p_update.add_argument("--priority", type=int, default=None)
+    p_update.add_argument("--body", default=None)
+    p_update.add_argument("--labels", default=None)
+    p_update.add_argument("--status", default=None)
+
+    # close
+    p_close = sub.add_parser("close", help="Close a node")
+    p_close.add_argument("id", help="Node ID")
+    p_close.add_argument("--reason", default="")
+
+    # link
+    p_link = sub.add_parser("link", help="Add an edge")
+    p_link.add_argument("from_id", help="From node ID")
+    p_link.add_argument("to_id", help="To node ID")
+    p_link.add_argument("--rel", required=True, choices=sorted(VALID_REL_TYPES))
+
+    # unlink
+    p_unlink = sub.add_parser("unlink", help="Remove an edge")
+    p_unlink.add_argument("from_id", help="From node ID")
+    p_unlink.add_argument("to_id", help="To node ID")
+    p_unlink.add_argument("--rel", required=True, choices=sorted(VALID_REL_TYPES))
+
+    # ready
+    p_ready = sub.add_parser("ready", help="Show ready queue")
+    p_ready.add_argument("--json", action="store_true")
+    p_ready.add_argument("--type", help="Filter by node type (thought, task, question)")
+    p_ready.add_argument("--priority", type=int, help="Filter by priority (1, 2, 3)")
+    p_ready.add_argument("--label", help="Filter by label (exact match)")
+
+    # log
+    p_log = sub.add_parser("log", help="Show event log")
+    p_log.add_argument("id", nargs="?", default=None, help="Filter to node ID")
+    p_log.add_argument("--json", action="store_true")
+
+    # capture - integrated from ithaca-capture.py
+    p_capture = sub.add_parser("capture", help="Capture a thought (zero-friction)")
+    p_capture.add_argument("thought", nargs="?", default=None, help="Thought text (or read from stdin)")
+    p_capture.add_argument("--no-commit", action="store_true", help="Don't auto-commit to git")
+    p_capture.add_argument("--verbose", action="store_true", help="Print captured node ID")
+
+    # prime - project sessionstart hook
+    p_prime = sub.add_parser("prime", help="Prime project context (sessionstart hook)")
+    p_prime.add_argument("--json", action="store_true", help="Output as JSON")
+
+    args = parser.parse_args(argv)
+
+    if not args.command:
+        parser.print_help()
+        sys.exit(1)
+
+    try:
+        path = find_graph_path()
+        # Auto-init for create
+        if args.command == "create" and not os.path.exists(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, "a").close()
+
+        g = Graph.load(path)
+
+        if args.command == "create":
+            labels = [l.strip() for l in args.labels.split(",") if l.strip()] if args.labels else []
+            body = args.body or ""
+            if args.body_file:
+                if args.body_file == "-":
+                    body = sys.stdin.read()
+                else:
+                    with open(args.body_file, "r") as bf:
+                        body = bf.read()
+            # Body is required unless --no-body is explicitly passed
+            if not body and not args.body_file and not args.no_body:
+                print("error: Body required. Use --body, --body-file, or --no-body to skip.", file=sys.stderr)
+                sys.exit(1)
+            node = g.create_node(
+                title=args.title,
+                type=args.type,
+                priority=args.priority,
+                body=body,
+                labels=labels,
+            )
+            print(node.id)
+
+        elif args.command == "show":
+            node = g.get_node(args.id)
+            edges = g.get_edges(node_id=node.id)
+            if args.children:
+                child_ids = [e.from_id for e in g.edges if e.rel_type == "derived-from" and e.to_id == node.id]
+                children = [g.nodes[cid] for cid in child_ids if cid in g.nodes]
+                children.sort(key=lambda n: (n.priority, n.created_at))
+                if args.json:
+                    print(json.dumps([node_to_dict(n) for n in children], indent=2))
+                else:
+                    if not children:
+                        print(f"no children derived from [{args.id}]")
+                    else:
+                        for n in children:
+                            print(format_node_short(n))
+            elif args.json:
+                d = node_to_dict(node)
+                d["edges"] = [edge_to_dict(e) for e in edges]
+                print(json.dumps(d, indent=2))
+            else:
+                print(format_node(node, edges))
+
+        elif args.command == "list":
+            nodes = g.list_nodes(
+                type=args.type,
+                status=args.status,
+                priority=args.priority if args.priority is not None else None,
+                label=args.label,
+            )
+            if args.json:
+                print(json.dumps([node_to_dict(n) for n in nodes], indent=2))
+            else:
+                for n in nodes:
+                    print(format_node_short(n))
+
+        elif args.command == "update":
+            kwargs = {}
+            if args.type is not None:
+                kwargs["type"] = args.type
+            if args.title is not None:
+                kwargs["title"] = args.title
+            if args.priority is not None:
+                kwargs["priority"] = args.priority
+            if args.body is not None:
+                kwargs["body"] = args.body
+            if args.labels is not None:
+                kwargs["labels"] = [l.strip() for l in args.labels.split(",") if l.strip()]
+            if args.status is not None:
+                kwargs["status"] = args.status
+            if not kwargs:
+                print("error: nothing to update", file=sys.stderr)
+                sys.exit(1)
+            node = g.update_node(args.id, **kwargs)
+            print(f"updated {node.id}")
+
+        elif args.command == "close":
+            node = g.close_node(args.id, reason=args.reason)
+            print(f"closed {node.id}")
+
+        elif args.command == "link":
+            g.add_edge(args.from_id, args.to_id, args.rel)
+            print(f"linked {args.from_id} --{args.rel}--> {args.to_id}")
+
+        elif args.command == "unlink":
+            g.remove_edge(args.from_id, args.to_id, args.rel)
+            print(f"unlinked {args.from_id} --{args.rel}--> {args.to_id}")
+
+        elif args.command == "ready":
+            ready = g.ready_queue()
+            question_count = len(g.question_queue())
+
+            # Apply filters
+            if args.type:
+                ready = [n for n in ready if n.type == args.type]
+            if args.priority:
+                ready = [n for n in ready if n.priority == args.priority]
+            if args.label:
+                ready = [n for n in ready if args.label in n.labels]
+
+            awaiting_count = len(g.awaiting_queue())
+
+            if args.json:
+                print(json.dumps([node_to_dict(n) for n in ready], indent=2))
+            else:
+                if not ready:
+                    print("no ready work")
+                else:
+                    for n in ready:
+                        print(format_node_short(n, show_acceptance=True))
+                if question_count > 0:
+                    print(f"{question_count} question(s) awaiting human input")
+                if awaiting_count > 0:
+                    print(f"{awaiting_count} awaiting node(s) pending external conditions")
+
+        elif args.command == "log":
+            events = g.get_events(node_id=args.id)
+            if args.json:
+                for e in events:
+                    print(json.dumps(e))
+            else:
+                for e in events:
+                    ts = e.get("ts", "")[:19]
+                    op = e.get("op", "")
+                    nid = e.get("id", e.get("from_id", ""))
+                    detail = ""
+                    if op == "create_node":
+                        detail = f"  {e.get('title', '')}"
+                    elif op == "update_node":
+                        changes = {k: v for k, v in e.items() if k not in ("ts", "op", "id")}
+                        detail = f"  {changes}"
+                    elif op in ("add_edge", "remove_edge"):
+                        detail = f"  {e.get('from_id','')} --{e.get('rel_type','')}--> {e.get('to_id','')}"
+                    print(f"{ts} {op:15s} {nid}{detail}")
+
+        elif args.command == "prime":
+            # Prime project context - generate useful startup context
+            # Ready queue summary with counts by priority
+            ready = g.ready_queue()
+
+            # Count by priority
+            counts = {}
+            for node in ready:
+                p = node.priority
+                counts[p] = counts.get(p, 0) + 1
+
+            # Build output
+            output = {
+                "total_ready": len(ready),
+                "by_priority": counts,
+                "top_items": [(node.id, node.title) for node in ready[:10]]
+            }
+
+            if args.json:
+                print(json.dumps(output, indent=2))
+            else:
+                print(f"Ready: {len(ready)} items")
+                for p in sorted(counts.keys()):
+                    print(f"  P{p}: {counts[p]}")
+                print("\nTop items:")
+                for nid, title in output["top_items"]:
+                    print(f"  [{nid}] {title[:60]}")
+
+        elif args.command == "capture":
+            import subprocess
+            # Get thought text from argument or stdin
+            text = args.thought
+            if not text:
+                if not sys.stdin.isatty():
+                    text = sys.stdin.read().strip()
+                else:
+                    print("Error: No thought provided", file=sys.stderr)
+                    sys.exit(1)
+
+            if not text:
+                print("Error: No thought provided", file=sys.stderr)
+                sys.exit(1)
+
+            # Parse into title and body
+            lines = text.split('\n', 1)
+            title = lines[0].strip()[:200]
+            body = lines[1].strip() if len(lines) > 1 else ''
+
+            # Create P3 thought node
+            node = g.create_node(
+                title=title,
+                type="thought",
+                body=body,
+                priority=3
+            )
+
+            # Auto-commit to git if requested
+            if not args.no_commit:
+                try:
+                    subprocess.run(['git', 'add', 'graph/events.jsonl'],
+                                 stderr=subprocess.DEVNULL, timeout=5)
+                    subprocess.run(['git', 'commit', '-m', f'capture: {title[:50]}'],
+                                 stderr=subprocess.DEVNULL, timeout=5)
+                except:
+                    pass  # Git operations optional
+
+            if args.verbose:
+                print(f"✓ Captured: {node.id}")
+            else:
+                print(node.id)
+
+    except GraphError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

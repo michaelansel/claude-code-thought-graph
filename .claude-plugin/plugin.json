@@ -1,0 +1,6 @@
+{
+  "name": "thought-graph",
+  "description": "Graph-based thought tracker for Claude Code — capture, refine, and execute ideas",
+  "version": "0.1.0",
+  "author": { "name": "Michael Ansel" }
+}
